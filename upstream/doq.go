@@ -68,6 +68,9 @@ type dnsOverQUIC struct {
 	// tlsConf is the configuration of TLS.
 	tlsConf *tls.Config
 
+	// ech owns the ECH policy and discovery state, if enabled.
+	ech *echState
+
 	// quicConfig is the QUIC configuration that is used for establishing
 	// connections to the upstream.  This configuration includes the TokenStore
 	// that needs to be stored for the lifetime of dnsOverQUIC since we can
@@ -155,6 +158,22 @@ func newDoQ(addr *url.URL, opts *Options) (u Upstream, err error) {
 		timeout:      opts.Timeout,
 	}
 
+	port, portErr := endpointPort(addr.Host, defaultPortDoQ)
+	if portErr != nil {
+		return nil, fmt.Errorf("preparing doq ech: %w", portErr)
+	}
+
+	u.(*dnsOverQUIC).ech, err = newECHState(
+		opts.ECH,
+		u,
+		addr.Hostname(),
+		port,
+		echTransportDoQ,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("preparing doq ech: %w", err)
+	}
+
 	runtime.SetFinalizer(u, (*dnsOverQUIC).Close)
 
 	return u, nil
@@ -165,6 +184,11 @@ var _ Upstream = (*dnsOverQUIC)(nil)
 
 // Address implements the [Upstream] interface for *dnsOverQUIC.
 func (p *dnsOverQUIC) Address() string { return p.addr.String() }
+
+// ECHStatus implements [ECHStatusProvider] for *dnsOverQUIC.
+func (p *dnsOverQUIC) ECHStatus() ECHStatus {
+	return p.ech.status()
+}
 
 // Exchange implements the [Upstream] interface for *dnsOverQUIC.
 func (p *dnsOverQUIC) Exchange(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
@@ -388,12 +412,34 @@ func (p *dnsOverQUIC) openConnection(ctx context.Context) (conn *quic.Conn, err 
 	ctx, cancel := p.withDeadline(ctx)
 	defer cancel()
 
-	conn, err = quic.DialAddrEarly(ctx, addr, p.tlsConf.Clone(), p.getQUICConfig())
+	conf, err := p.ech.prepareTLSConfig(ctx, p.tlsConf)
 	if err != nil {
-		return nil, fmt.Errorf("dialing quic connection to %s: %w", p.addr, err)
+		return nil, fmt.Errorf("preparing quic connection to %s: %w", p.addr, err)
 	}
 
-	return conn, nil
+	for attempt := 0; ; attempt++ {
+		conn, err = quic.DialAddrEarly(ctx, addr, conf, p.getQUICConfig())
+		if err == nil {
+			p.ech.recordHandshake(conn.ConnectionState().TLS)
+
+			return conn, nil
+		}
+
+		if attempt == 0 {
+			retry, ok := p.ech.retryConfig(err, conf.EncryptedClientHelloConfigList)
+			if ok {
+				conf = p.tlsConf.Clone()
+				conf.MinVersion = tls.VersionTLS13
+				conf.EncryptedClientHelloConfigList = retry
+
+				continue
+			}
+		}
+
+		p.ech.recordError(err)
+
+		return nil, fmt.Errorf("dialing quic connection to %s: %w", p.addr, err)
+	}
 }
 
 // closeConnWithError closes the active connection with error to make sure that

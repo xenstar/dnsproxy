@@ -59,6 +59,9 @@ type dnsOverHTTPS struct {
 	// tlsConf is the configuration of TLS.
 	tlsConf *tls.Config
 
+	// ech owns the ECH policy and discovery state, if enabled.
+	ech *echState
+
 	// The Client's Transport typically has internal state (cached TCP
 	// connections), so Clients should be reused instead of created as needed.
 	// Clients are safe for concurrent use by multiple goroutines.
@@ -138,6 +141,22 @@ func newDoH(addr *url.URL, opts *Options) (u Upstream, err error) {
 		ups.tlsConf.NextProtos = append(ups.tlsConf.NextProtos, string(v))
 	}
 
+	port, portErr := endpointPort(addr.Host, defaultPortDoH)
+	if portErr != nil {
+		return nil, fmt.Errorf("preparing doh ech: %w", portErr)
+	}
+
+	ups.ech, err = newECHState(
+		opts.ECH,
+		ups,
+		addr.Hostname(),
+		port,
+		echTransportDoH,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("preparing doh ech: %w", err)
+	}
+
 	runtime.SetFinalizer(ups, (*dnsOverHTTPS).Close)
 
 	return ups, nil
@@ -150,6 +169,11 @@ var _ Upstream = (*dnsOverHTTPS)(nil)
 // is redacted: if the original URL of this upstream contains a userinfo with a
 // password, the password is replaced with "xxxxx".
 func (p *dnsOverHTTPS) Address() string { return p.addrRedacted }
+
+// ECHStatus implements [ECHStatusProvider] for *dnsOverHTTPS.
+func (p *dnsOverHTTPS) ECHStatus() ECHStatus {
+	return p.ech.status()
+}
 
 // Exchange implements the [Upstream] interface for *dnsOverHTTPS.
 func (p *dnsOverHTTPS) Exchange(ctx context.Context, req *dns.Msg) (resp *dns.Msg, err error) {
@@ -497,7 +521,14 @@ func (p *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripper
 		TLSClientConfig:    tlsConf,
 		DisableCompression: true,
 		DialContext:        dialContext,
-		IdleConnTimeout:    transportDefaultIdleConnTimeout,
+		DialTLSContext: func(
+			ctx context.Context,
+			_ string,
+			_ string,
+		) (conn net.Conn, dialErr error) {
+			return p.dialTLS(ctx, dialContext, tlsConf)
+		},
+		IdleConnTimeout: transportDefaultIdleConnTimeout,
 		// Restrict a single TLS handshake.
 		//
 		// TODO(e.burkov):  Consider adding a separate field into [Options] to
@@ -596,10 +627,10 @@ func (p *dnsOverHTTPS) createTransportH3(
 			// Ignore the address and always connect to the one that we got
 			// from the bootstrapper.
 			_ string,
-			tlsCfg *tls.Config,
-			cfg *quic.Config,
+			_ *tls.Config,
+			_ *quic.Config,
 		) (c *quic.Conn, err error) {
-			return quic.DialAddrEarly(ctx, addr, tlsCfg, cfg)
+			return p.dialQUIC(ctx, addr, tlsConfig)
 		},
 		DisableCompression: true,
 		TLSClientConfig:    tlsConfig,
@@ -697,7 +728,7 @@ func (p *dnsOverHTTPS) probeQUIC(
 	ctx, cancel := context.WithTimeout(ctx, t)
 	defer cancel()
 
-	conn, err := quic.DialAddrEarly(ctx, addr, tlsConfig, p.getQUICConfig())
+	conn, err := p.dialQUIC(ctx, addr, tlsConfig)
 	if err != nil {
 		ch <- fmt.Errorf("opening quic connection to %s: %w", p.addrRedacted, err)
 		return
@@ -722,7 +753,7 @@ func (p *dnsOverHTTPS) probeTLS(
 ) {
 	startTime := time.Now()
 
-	conn, err := tlsDial(ctx, dialContext, tlsConfig)
+	conn, err := p.dialTLS(ctx, dialContext, tlsConfig)
 	if err != nil {
 		ch <- fmt.Errorf("opening TLS connection: %w", err)
 		return
@@ -735,6 +766,81 @@ func (p *dnsOverHTTPS) probeTLS(
 
 	elapsed := time.Since(startTime)
 	p.logger.DebugContext(ctx, "tls connection established", "elapsed", elapsed)
+}
+
+// dialTLS opens an HTTPS TCP connection and applies the ECH policy.  A
+// rejected ECH handshake gets one new-connection retry with the server's
+// authenticated RetryConfigList, which is not persisted.
+func (p *dnsOverHTTPS) dialTLS(
+	ctx context.Context,
+	dialContext bootstrap.DialHandler,
+	base *tls.Config,
+) (conn net.Conn, err error) {
+	conf, err := p.ech.prepareTLSConfig(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+
+	for attempt := 0; ; attempt++ {
+		tlsConn, dialErr := tlsDial(ctx, dialContext, conf)
+		if dialErr == nil {
+			p.ech.recordHandshake(tlsConn.ConnectionState())
+
+			return tlsConn, nil
+		}
+
+		if attempt == 0 {
+			retry, ok := p.ech.retryConfig(dialErr, conf.EncryptedClientHelloConfigList)
+			if ok {
+				conf = base.Clone()
+				conf.MinVersion = tls.VersionTLS13
+				conf.EncryptedClientHelloConfigList = retry
+
+				continue
+			}
+		}
+
+		p.ech.recordError(dialErr)
+
+		return nil, dialErr
+	}
+}
+
+// dialQUIC opens an HTTPS-over-QUIC connection and applies the ECH policy,
+// including at most one authenticated rejection retry.
+func (p *dnsOverHTTPS) dialQUIC(
+	ctx context.Context,
+	addr string,
+	base *tls.Config,
+) (conn *quic.Conn, err error) {
+	conf, err := p.ech.prepareTLSConfig(ctx, base)
+	if err != nil {
+		return nil, err
+	}
+
+	for attempt := 0; ; attempt++ {
+		conn, err = quic.DialAddrEarly(ctx, addr, conf, p.getQUICConfig())
+		if err == nil {
+			p.ech.recordHandshake(conn.ConnectionState().TLS)
+
+			return conn, nil
+		}
+
+		if attempt == 0 {
+			retry, ok := p.ech.retryConfig(err, conf.EncryptedClientHelloConfigList)
+			if ok {
+				conf = base.Clone()
+				conf.MinVersion = tls.VersionTLS13
+				conf.EncryptedClientHelloConfigList = retry
+
+				continue
+			}
+		}
+
+		p.ech.recordError(err)
+
+		return nil, err
+	}
 }
 
 // supportsH3 returns true if HTTP/3 is supported by this upstream.

@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -104,6 +105,16 @@ type Options struct {
 	// DNS-over-HTTPS client.  If not set, HTTP/1.1 and HTTP/2 will be used.
 	HTTPVersions []HTTPVersion
 
+	// ECHConfigs maps an upstream address, exactly as passed to
+	// [AddressToUpstream], to its ECH policy.  This lets a single
+	// [Options] configure independent policies for several endpoints.
+	ECHConfigs map[string]ECHConfig
+
+	// ECH is the selected ECH policy for one upstream.  Callers normally set
+	// [Options.ECHConfigs] on shared options and let [AddressToUpstream]
+	// select the matching entry.
+	ECH *ECHConfig
+
 	// Timeout is the default upstream timeout.  It's also used as a timeout for
 	// bootstrap DNS requests.  Zero value disables the timeout.
 	Timeout time.Duration
@@ -120,10 +131,21 @@ type Options struct {
 //
 // NOTE:  Clone does not produce a deep copy of o.
 func (o *Options) Clone() (clone *Options) {
+	var echConfigs map[string]ECHConfig
+	if o.ECHConfigs != nil {
+		echConfigs = make(map[string]ECHConfig, len(o.ECHConfigs))
+		for addr, cfg := range o.ECHConfigs {
+			cfg.ConfigList = slices.Clone(cfg.ConfigList)
+			echConfigs[addr] = cfg
+		}
+	}
+
 	return &Options{
 		Bootstrap:                 o.Bootstrap,
 		Timeout:                   o.Timeout,
 		HTTPVersions:              o.HTTPVersions,
+		ECHConfigs:                echConfigs,
+		ECH:                       o.ECH,
 		VerifyServerCertificate:   o.VerifyServerCertificate,
 		VerifyConnection:          o.VerifyConnection,
 		VerifyDNSCryptCertificate: o.VerifyDNSCryptCertificate,
@@ -198,6 +220,10 @@ func AddressToUpstream(addr string, opts *Options) (u Upstream, err error) {
 	}
 
 	optsToUse := opts.Clone()
+	if cfg, ok := opts.ECHConfigs[addr]; ok {
+		cfg.ConfigList = slices.Clone(cfg.ConfigList)
+		optsToUse.ECH = &cfg
+	}
 
 	if optsToUse.Logger == nil {
 		optsToUse.Logger = slog.Default()

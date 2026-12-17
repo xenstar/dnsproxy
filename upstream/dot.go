@@ -35,6 +35,9 @@ type dnsOverTLS struct {
 	// tlsConf is the configuration of TLS.
 	tlsConf *tls.Config
 
+	// ech owns the ECH policy and discovery state, if enabled.
+	ech *echState
+
 	// connsMu protects conns.
 	connsMu *sync.Mutex
 
@@ -87,6 +90,22 @@ func newDoT(addr *url.URL, opts *Options) (ups Upstream, err error) {
 		timeout: opts.Timeout,
 	}
 
+	port, portErr := endpointPort(addr.Host, defaultPortDoT)
+	if portErr != nil {
+		return nil, fmt.Errorf("preparing dot ech: %w", portErr)
+	}
+
+	tlsUps.ech, err = newECHState(
+		opts.ECH,
+		tlsUps,
+		addr.Hostname(),
+		port,
+		echTransportDoT,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("preparing dot ech: %w", err)
+	}
+
 	runtime.SetFinalizer(tlsUps, (*dnsOverTLS).Close)
 
 	return tlsUps, nil
@@ -125,7 +144,7 @@ func (p *dnsOverTLS) Exchange(ctx context.Context, req *dns.Msg) (reply *dns.Msg
 		)
 
 		// Retry.
-		conn, err = tlsDial(ctx, h, p.tlsConf.Clone())
+		conn, err = p.dialTLS(ctx, h)
 		if err != nil {
 			return nil, fmt.Errorf(
 				"dialing %s: connecting to %s: %w",
@@ -170,7 +189,7 @@ func (p *dnsOverTLS) conn(ctx context.Context, h bootstrap.DialHandler) (conn ne
 	// Dial a new connection outside the lock, if needed.
 	defer func() {
 		if conn == nil {
-			conn, err = tlsDial(ctx, h, p.tlsConf.Clone())
+			conn, err = p.dialTLS(ctx, h)
 			err = errors.Annotate(err, "connecting to %s: %w", p.tlsConf.ServerName)
 		}
 	}()
@@ -208,6 +227,48 @@ func (p *dnsOverTLS) putBack(conn net.Conn) {
 	defer p.connsMu.Unlock()
 
 	p.conns = append(p.conns, conn)
+}
+
+// ECHStatus implements [ECHStatusProvider] for *dnsOverTLS.
+func (p *dnsOverTLS) ECHStatus() ECHStatus {
+	return p.ech.status()
+}
+
+// dialTLS dials a new DoT connection and applies the ECH policy.  A rejected
+// ECH handshake is retried at most once on a new connection with the server's
+// authenticated RetryConfigList.  The retry list is not persisted.
+func (p *dnsOverTLS) dialTLS(
+	ctx context.Context,
+	h bootstrap.DialHandler,
+) (conn *tls.Conn, err error) {
+	conf, err := p.ech.prepareTLSConfig(ctx, p.tlsConf)
+	if err != nil {
+		return nil, err
+	}
+
+	for attempt := 0; ; attempt++ {
+		conn, err = tlsDial(ctx, h, conf)
+		if err == nil {
+			p.ech.recordHandshake(conn.ConnectionState())
+
+			return conn, nil
+		}
+
+		if attempt == 0 {
+			retry, ok := p.ech.retryConfig(err, conf.EncryptedClientHelloConfigList)
+			if ok {
+				conf = p.tlsConf.Clone()
+				conf.MinVersion = tls.VersionTLS13
+				conf.EncryptedClientHelloConfigList = retry
+
+				continue
+			}
+		}
+
+		p.ech.recordError(err)
+
+		return nil, err
+	}
 }
 
 // exchangeWithConn tries to exchange the query using conn.
